@@ -1,0 +1,17 @@
+# Gradle
+.gradle/
+**/build/
+
+# Python
+__pycache__/
+*.py[cod]
+backend/venv/
+venv/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
