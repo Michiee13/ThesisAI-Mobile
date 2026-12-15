@@ -14,6 +14,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.FrameLayout
+import android.graphics.drawable.GradientDrawable
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
@@ -28,10 +30,12 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
-    private val backgroundColor = Color.rgb(247, 248, 252)
-    private val primaryColor = Color.rgb(101, 88, 211)
-    private val darkColor = Color.rgb(39, 42, 58)
-    private val mutedColor = Color.rgb(126, 130, 150)
+    private val backgroundColor = Color.rgb(5, 5, 5)
+    private val primaryColor = Color.rgb(255, 48, 48)
+    private val darkColor = Color.WHITE
+    private val mutedColor = Color.rgb(160, 160, 160)
+
+    private var activeProject: JSONObject? = null
 
     private val backendBaseUrl =
         "https://thesisai-backend.onrender.com"
@@ -39,6 +43,7 @@ class MainActivity : Activity() {
     private val healthUrl = "$backendBaseUrl/health"
     private val uploadUrl = "$backendBaseUrl/upload"
     private val analysisUrl = "$backendBaseUrl/analyze-file"
+    private val projectAnalysisUrl = "$backendBaseUrl/analyze-project"
 
     private val preferences by lazy {
         getSharedPreferences("thesisai_projects", MODE_PRIVATE)
@@ -47,15 +52,45 @@ class MainActivity : Activity() {
     private var pendingProjectId = ""
     private var pendingChapter = 0
 
+    // TEMPORARY STARTUP DIAGNOSTIC
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.statusBarColor = backgroundColor
-        window.navigationBarColor = Color.WHITE
-        window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        try {
+            window.statusBarColor = Color.BLACK
+            window.navigationBarColor = Color.BLACK
+            window.decorView.systemUiVisibility = 0
 
-        showDashboard()
+            showDashboard()
+
+        } catch (error: Throwable) {
+
+            val errorDetails = TextView(this).apply {
+                text = """
+                    THESISAI STARTUP ERROR
+
+                    ${error.javaClass.name}
+
+                    ${error.message ?: "No error message"}
+
+                    FULL DETAILS:
+
+                    ${error.stackTraceToString()}
+                """.trimIndent()
+
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setPadding(24, 24, 24, 24)
+                setTextIsSelectable(true)
+            }
+
+            val errorScreen = ScrollView(this).apply {
+                setBackgroundColor(Color.BLACK)
+                addView(errorDetails)
+            }
+
+            setContentView(errorScreen)
+        }
     }
 
     override fun onActivityResult(
@@ -91,6 +126,183 @@ class MainActivity : Activity() {
                 saveDatasetFile(uri, pendingProjectId)
             }
         }
+    }
+
+    private fun showScreen(content: View) {
+        val root = FrameLayout(this)
+        root.setBackgroundColor(Color.BLACK)
+
+        val mainColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(18, 12, 18, 12)
+            setBackgroundColor(Color.rgb(12, 12, 12))
+        }
+
+        val menuButton = TextView(this).apply {
+            text = "☰"
+            textSize = 29f
+            setTextColor(primaryColor)
+            gravity = Gravity.CENTER
+            setPadding(8, 2, 18, 2)
+        }
+
+        val brand = TextView(this).apply {
+            text = "THESISAI"
+            textSize = 21f
+            setTextColor(Color.WHITE)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        }
+
+        topBar.addView(menuButton)
+        topBar.addView(brand)
+
+        mainColumn.addView(
+            topBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        mainColumn.addView(
+            content,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        root.addView(
+            mainColumn,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val overlay = View(this).apply {
+            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            visibility = View.GONE
+        }
+
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val drawer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(20, 30, 16, 20)
+            setBackgroundColor(Color.rgb(15, 15, 15))
+            visibility = View.GONE
+            elevation = 20f
+        }
+
+        val drawerParams = FrameLayout.LayoutParams(
+            (resources.displayMetrics.widthPixels * 0.78f).toInt(),
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            Gravity.START
+        )
+
+        val drawerTitle = TextView(this).apply {
+            text = "THESISAI"
+            textSize = 25f
+            setTextColor(primaryColor)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(4, 4, 4, 8)
+        }
+
+        drawer.addView(drawerTitle)
+
+        val subtitle = TextView(this).apply {
+            text = "RESEARCH CONTROL PANEL"
+            textSize = 10f
+            setTextColor(mutedColor)
+            setPadding(4, 0, 4, 24)
+        }
+
+        drawer.addView(subtitle)
+
+        fun addMenuItem(label: String, action: () -> Unit) {
+            val item = TextView(this).apply {
+                text = "›   $label"
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                setPadding(12, 15, 8, 15)
+                setOnClickListener {
+                    drawer.visibility = View.GONE
+                    overlay.visibility = View.GONE
+                    action()
+                }
+            }
+            drawer.addView(item)
+
+            val divider = View(this).apply {
+                setBackgroundColor(Color.rgb(45, 45, 45))
+            }
+            drawer.addView(
+                divider,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    1
+                )
+            )
+        }
+
+        addMenuItem("Dashboard") { showDashboard() }
+        addMenuItem("My Projects") { showDashboard() }
+        addMenuItem("Upload Thesis Chapters") {
+            val project = activeProject
+            if (project != null) showProjectDetails(project)
+            else showMessage("Open a project first.")
+        }
+        addMenuItem("Upload Dataset") {
+            val project = activeProject
+            if (project != null) showProjectDetails(project)
+            else showMessage("Open a project first.")
+        }
+        addMenuItem("AI Research Analysis") {
+            showMessage("AI Research Analysis is not yet implemented.")
+        }
+        addMenuItem("Machine Learning") {
+            showMessage("Machine Learning tools are not yet implemented.")
+        }
+        addMenuItem("Generate Website System") {
+            showMessage("Website generation is not yet implemented.")
+        }
+        addMenuItem("Generate Final Outputs") {
+            showMessage("Final output generation is not yet implemented.")
+        }
+        addMenuItem("Settings") {
+            showMessage("Settings will be available in a later update.")
+        }
+        addMenuItem("About ThesisAI") {
+            showMessage("ThesisAI Mobile • Research Assistant")
+        }
+
+        root.addView(drawer, drawerParams)
+
+        menuButton.setOnClickListener {
+            overlay.visibility = View.VISIBLE
+            drawer.visibility = View.VISIBLE
+        }
+
+        overlay.setOnClickListener {
+            drawer.visibility = View.GONE
+            overlay.visibility = View.GONE
+        }
+
+        setContentView(root)
     }
 
     private fun showDashboard() {
@@ -187,12 +399,20 @@ class MainActivity : Activity() {
             "Import Excel or CSV files for data analysis."
         )
 
-        addFeatureCard(
-            container,
-            "03",
-            "AI Research Analysis",
-            "Analyze your research, methodology, and dataset."
-        )
+addFeatureCard(
+    container,
+    "03",
+    "AI Research Analysis",
+    "Analyze your research, methodology, and dataset."
+) {
+    val project = activeProject
+
+    if (project != null) {
+        analyzeProjectWithAI(project)
+    } else {
+        showMessage("Open a project first.")
+    }
+}
 
         addFeatureCard(
             container,
@@ -258,7 +478,7 @@ class MainActivity : Activity() {
             }
         )
 
-        setContentView(scrollView)
+        showScreen(scrollView)
     }
 
     private fun checkBackendConnection(statusView: TextView) {
@@ -414,7 +634,7 @@ class MainActivity : Activity() {
             }
         )
 
-        setContentView(scrollView)
+        showScreen(scrollView)
     }
 
     private fun displaySavedProjects(parent: LinearLayout) {
@@ -472,6 +692,8 @@ class MainActivity : Activity() {
     }
 
     private fun showProjectDetails(project: JSONObject) {
+        activeProject = project
+
         val scrollView = ScrollView(this)
         scrollView.setBackgroundColor(backgroundColor)
 
@@ -557,7 +779,7 @@ class MainActivity : Activity() {
             }
         )
 
-        setContentView(scrollView)
+        showScreen(scrollView)
     }
 
     private fun addChapterUpload(
@@ -860,110 +1082,355 @@ class MainActivity : Activity() {
         }
     }
 
-    // Calls the deployed /analyze-file endpoint using the stored filename.
-    private fun analyzeUploadedDataset(project: JSONObject) {
-        val projectId = project.optString("id")
-        val storedName = project.optString("datasetStoredName")
 
-        if (projectId.isBlank() || storedName.isBlank()) {
-            showMessage("Dataset upload information is incomplete. Please upload it again.")
-            return
-        }
+private fun analyzeUploadedDataset(project: JSONObject) {
+    val projectId = project.optString("id")
+    val storedName = project.optString("datasetStoredName")
 
-        Toast.makeText(
-            this,
-            "Analyzing dataset. Please wait...",
-            Toast.LENGTH_LONG
-        ).show()
+    if (projectId.isBlank() || storedName.isBlank()) {
+        showMessage("Dataset upload information is incomplete. Please upload it again.")
+        return
+    }
 
-        thread {
-            var responseObject: JSONObject? = null
-            var errorMessage = ""
-            var success = false
-            var connection: HttpURLConnection? = null
+    Toast.makeText(
+        this,
+        "Analyzing dataset. Please wait...",
+        Toast.LENGTH_LONG
+    ).show()
 
-            try {
-                connection =
-                    URL(analysisUrl).openConnection() as HttpURLConnection
+    thread {
+        var responseObject: JSONObject? = null
+        var errorMessage = ""
+        var success = false
+        var connection: HttpURLConnection? = null
 
-                connection.requestMethod = "POST"
-                connection.doOutput = true
-                connection.connectTimeout = 60000
-                connection.readTimeout = 180000
+        try {
+            connection =
+                URL(analysisUrl).openConnection() as HttpURLConnection
 
-                connection.setRequestProperty(
-                    "Accept",
-                    "application/json"
-                )
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.connectTimeout = 60000
+            connection.readTimeout = 180000
 
-                connection.setRequestProperty(
-                    "Content-Type",
-                    "application/x-www-form-urlencoded; charset=UTF-8"
-                )
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty(
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=UTF-8"
+            )
 
-                fun encode(value: String): String {
-                    return URLEncoder.encode(value, "UTF-8")
-                }
-
-                val requestBody = listOf(
-                    "project_id=${encode(projectId)}",
-                    "file_type=${encode("dataset")}",
-                    "stored_filename=${encode(storedName)}"
-                ).joinToString("&")
-
-                connection.outputStream.use { output ->
-                    output.write(requestBody.toByteArray(Charsets.UTF_8))
-                    output.flush()
-                }
-
-                val responseCode = connection.responseCode
-
-                val responseText = if (responseCode in 200..299) {
-                    connection.inputStream.bufferedReader().use {
-                        it.readText()
-                    }
-                } else {
-                    connection.errorStream?.bufferedReader()?.use {
-                        it.readText()
-                    } ?: "No server error details available."
-                }
-
-                if (responseCode in 200..299) {
-                    responseObject = JSONObject(responseText)
-
-                    success =
-                        responseObject.optString("status") == "analyzed"
-
-                    if (!success) {
-                        errorMessage = responseObject.optString(
-                            "message",
-                            "The server did not return an analysis result."
-                        )
-                    }
-                } else {
-                    errorMessage = "HTTP $responseCode: $responseText"
-                }
-
-            } catch (e: Exception) {
-                errorMessage =
-                    e.localizedMessage ?: "Unknown analysis error."
-            } finally {
-                connection?.disconnect()
+            fun encode(value: String): String {
+                return URLEncoder.encode(value, "UTF-8")
             }
 
-            runOnUiThread {
-                if (success && responseObject != null) {
-                    showDatasetAnalysis(project, responseObject!!)
-                } else {
-                    Toast.makeText(
-                        this,
-                        "Dataset analysis failed: $errorMessage",
-                        Toast.LENGTH_LONG
-                    ).show()
+            val requestBody = listOf(
+                "project_id=${encode(projectId)}",
+                "file_type=${encode("dataset")}",
+                "stored_filename=${encode(storedName)}"
+            ).joinToString("&")
+
+            connection.outputStream.use { output ->
+                output.write(requestBody.toByteArray(Charsets.UTF_8))
+                output.flush()
+            }
+
+            val responseCode = connection.responseCode
+
+            val responseText = if (responseCode in 200..299) {
+                connection.inputStream.bufferedReader().use {
+                    it.readText()
                 }
+            } else {
+                connection.errorStream?.bufferedReader()?.use {
+                    it.readText()
+                } ?: "No server error details available."
+            }
+
+            if (responseCode in 200..299) {
+                responseObject = JSONObject(responseText)
+                success = responseObject.optString("status") == "analyzed"
+
+                if (!success) {
+                    errorMessage = responseObject.optString(
+                        "message",
+                        "The server did not return an analysis result."
+                    )
+                }
+            } else {
+                errorMessage = "HTTP $responseCode: $responseText"
+            }
+
+        } catch (e: Exception) {
+            errorMessage = e.localizedMessage ?: "Unknown analysis error."
+        } finally {
+            connection?.disconnect()
+        }
+
+        runOnUiThread {
+            if (success && responseObject != null) {
+                showDatasetAnalysis(project, responseObject!!)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Dataset analysis failed: $errorMessage",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
+}
+
+
+
+    // Calls the deployed /analyze-file endpoint using the stored filename.
+
+private fun analyzeProjectWithAI(project: JSONObject) {
+    val projectId = project.optString("id")
+
+    val chapter1 = project.optString("chapter1StoredName")
+    val chapter2 = project.optString("chapter2StoredName")
+    val chapter3 = project.optString("chapter3StoredName")
+    val dataset = project.optString("datasetStoredName")
+
+    if (projectId.isBlank()) {
+        showMessage("Invalid project.")
+        return
+    }
+
+    if (
+        chapter1.isBlank() ||
+        chapter2.isBlank() ||
+        chapter3.isBlank() ||
+        dataset.isBlank()
+    ) {
+        showMessage(
+            "Please upload Chapters 1–3 and your dataset first."
+        )
+        return
+    }
+
+    Toast.makeText(
+        this,
+        "AI Research Analysis started. Please wait...",
+        Toast.LENGTH_LONG
+    ).show()
+
+    thread {
+        var responseObject: JSONObject? = null
+        var errorMessage = ""
+        var success = false
+        var connection: HttpURLConnection? = null
+
+        try {
+            connection =
+                URL(projectAnalysisUrl).openConnection() as HttpURLConnection
+
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.connectTimeout = 60000
+            connection.readTimeout = 300000
+
+            connection.setRequestProperty(
+                "Accept",
+                "application/json"
+            )
+
+            connection.setRequestProperty(
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=UTF-8"
+            )
+
+            fun encode(value: String): String {
+                return URLEncoder.encode(value, "UTF-8")
+            }
+
+            val requestBody = listOf(
+                "project_id=${encode(projectId)}",
+                "chapter1_filename=${encode(chapter1)}",
+                "chapter2_filename=${encode(chapter2)}",
+                "chapter3_filename=${encode(chapter3)}",
+                "dataset_filename=${encode(dataset)}"
+            ).joinToString("&")
+
+            connection.outputStream.use { output ->
+                output.write(requestBody.toByteArray(Charsets.UTF_8))
+                output.flush()
+            }
+
+            val responseCode = connection.responseCode
+
+            val responseText = if (responseCode in 200..299) {
+                connection.inputStream.bufferedReader().use {
+                    it.readText()
+                }
+            } else {
+                connection.errorStream?.bufferedReader()?.use {
+                    it.readText()
+                } ?: "No server error details available."
+            }
+
+            if (responseCode in 200..299) {
+                responseObject = JSONObject(responseText)
+
+                success =
+                    responseObject.optString("status") == "analyzed"
+
+                if (!success) {
+                    errorMessage = responseObject.optString(
+                        "message",
+                        "AI analysis was not completed."
+                    )
+                }
+            } else {
+                errorMessage = "HTTP $responseCode: $responseText"
+            }
+
+        } catch (e: Exception) {
+            errorMessage =
+                e.localizedMessage ?: "Unknown AI analysis error."
+        } finally {
+            connection?.disconnect()
+        }
+
+        runOnUiThread {
+            if (success && responseObject != null) {
+                val result = responseObject!!
+
+                val latestProject = findProject(projectId)
+
+                if (latestProject == null) {
+                    showMessage("Project could not be found.")
+                    return@runOnUiThread
+                }
+
+                val projects = getProjects()
+
+                for (index in 0 until projects.length()) {
+                    val savedProject =
+                        projects.optJSONObject(index) ?: continue
+
+                    if (savedProject.optString("id") == projectId) {
+                        savedProject.put(
+                            "aiAnalysis",
+                            result.optString("analysis")
+                        )
+
+                        savedProject.put(
+                            "aiAnalysisGeneratedAt",
+                            result.optString("generated_at")
+                        )
+
+                        savedProject.put(
+                            "aiAnalysisStatus",
+                            "completed"
+                        )
+
+                        projects.put(index, savedProject)
+
+                        preferences.edit()
+                            .putString("projects", projects.toString())
+                            .apply()
+
+                        activeProject = savedProject
+                        break
+                    }
+                }
+
+                showAIResearchAnalysis(latestProject, result)
+
+            } else {
+                Toast.makeText(
+                    this,
+                    "AI Research Analysis failed: $errorMessage",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+}
+
+
+    private fun showAIResearchAnalysis(
+    project: JSONObject,
+    response: JSONObject
+) {
+    val analysis = response.optString(
+        "analysis",
+        project.optString("aiAnalysis")
+    )
+
+    if (analysis.isBlank()) {
+        showMessage("No AI research analysis was returned.")
+        return
+    }
+
+    val scrollView = ScrollView(this)
+    scrollView.setBackgroundColor(backgroundColor)
+
+    val container = LinearLayout(this)
+    container.orientation = LinearLayout.VERTICAL
+    container.setPadding(22, 28, 22, 28)
+
+    scrollView.addView(container)
+
+    container.addView(
+        text("AI Research Analysis", 26f, darkColor, true)
+    )
+
+    container.addView(
+        text(project.optString("projectTitle"), 15f, mutedColor)
+    )
+
+    addSpace(container, 16)
+
+    val infoCard = card()
+
+    infoCard.addView(
+        text("GEMINI AI ANALYSIS", 14f, primaryColor, true)
+    )
+
+    infoCard.addView(
+        text(
+            "Your Chapters 1–3 and dataset have been reviewed. " +
+                "Please carefully evaluate the findings and recommendations.",
+            14f,
+            mutedColor
+        )
+    )
+
+    container.addView(infoCard)
+    addSpace(container, 12)
+
+    val analysisCard = card()
+
+    analysisCard.addView(
+        text("ANALYSIS RESULTS", 16f, darkColor, true)
+    )
+
+    addSpace(analysisCard, 8)
+
+    analysisCard.addView(
+        text(analysis, 14f, darkColor)
+    )
+
+    container.addView(analysisCard)
+
+    addSpace(container, 20)
+
+    container.addView(
+        createButton("Back to Project Details") {
+            showProjectDetails(project)
+        }
+    )
+
+    container.addView(
+        createButton("Back to Dashboard") {
+            showDashboard()
+        }
+    )
+
+    showScreen(scrollView)
+}
 
     // Displays the generic dataset profile returned by the backend.
     private fun showDatasetAnalysis(
@@ -1112,7 +1579,7 @@ class MainActivity : Activity() {
             }
         )
 
-        setContentView(scrollView)
+        showScreen(scrollView)
     }
 
     private fun addAnalysisMetric(
@@ -1578,10 +2045,10 @@ class MainActivity : Activity() {
         return EditText(this).apply {
             hint = hintText
             textSize = 15f
-            setTextColor(darkColor)
+            setTextColor(Color.WHITE)
             setHintTextColor(mutedColor)
             setPadding(14, 12, 14, 12)
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(Color.rgb(25, 25, 25))
 
             if (multiline) {
                 minLines = 3
@@ -1602,35 +2069,46 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addFeatureCard(
-        parent: LinearLayout,
-        number: String,
-        title: String,
-        description: String
-    ) {
-        val feature = card()
 
-        feature.addView(text(number, 13f, primaryColor, true))
-        feature.addView(text(title, 17f, darkColor, true))
-        feature.addView(text(description, 14f, mutedColor))
+private fun addFeatureCard(
+    parent: LinearLayout,
+    number: String,
+    title: String,
+    description: String,
+    onClick: (() -> Unit)? = null
+) {
+    val feature = card()
 
-        feature.addView(
-            createButton("Open") {
+    feature.addView(text(number, 13f, primaryColor, true))
+    feature.addView(text(title, 17f, darkColor, true))
+    feature.addView(text(description, 14f, mutedColor))
+
+    feature.addView(
+        createButton("Open") {
+            if (onClick != null) {
+                onClick()
+            } else {
                 showMessage(
                     "$title will be implemented in a later step."
                 )
             }
-        )
+        }
+    )
 
-        parent.addView(feature)
-        addSpace(parent, 12)
-    }
+    parent.addView(feature)
+    addSpace(parent, 12)
+}
+
 
     private fun card(): LinearLayout {
         val layout = LinearLayout(this)
         layout.orientation = LinearLayout.VERTICAL
         layout.setPadding(18, 18, 18, 18)
-        layout.setBackgroundColor(Color.WHITE)
+        layout.background = GradientDrawable().apply {
+            setColor(Color.rgb(20, 20, 20))
+            cornerRadius = 18f
+            setStroke(1, Color.rgb(48, 48, 48))
+        }
 
         val params = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
