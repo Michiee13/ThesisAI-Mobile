@@ -6,6 +6,9 @@ import json
 import math
 import os
 import re
+import logging
+
+logger = logging.getLogger(__name__)
 
 import pandas as pd
 
@@ -1461,11 +1464,16 @@ AGGREGATED DATASET PROFILE:
         raise
 
     except Exception as error:
+        logger.exception(
+            "AI Research Analysis failed for project_id=%s",
+            project_id
+        )
+
         raise HTTPException(
             status_code=502,
             detail=(
-                "Gemini research analysis failed. "
-                f"Please try again. ({str(error)[:200]})"
+                "AI Research Analysis failed. "
+                f"{type(error).__name__}: {str(error)[:300]}"
             )
         )
 
