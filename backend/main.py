@@ -9,6 +9,40 @@ import re
 
 import pandas as pd
 
+from sklearn.base import clone
+from sklearn.cluster import KMeans
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (
+    accuracy_score,
+    adjusted_rand_score,
+    classification_report,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+    silhouette_score
+)
+from sklearn.model_selection import (
+    cross_val_score,
+    train_test_split,
+    StratifiedKFold,
+    KFold
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    OneHotEncoder,
+    StandardScaler,
+    LabelEncoder
+)
+from sklearn.ensemble import (
+    RandomForestClassifier,
+    ExtraTreesClassifier,
+    ExtraTreesRegressor
+)
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.tree import DecisionTreeClassifier
+
 from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
@@ -20,7 +54,7 @@ from pypdf import PdfReader
 from google import genai
 
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 
 app = FastAPI(
     title="ThesisAI Backend",
@@ -83,6 +117,120 @@ def get_project_directory(project_id: str) -> Path:
         project_id
     )
     return UPLOAD_DIR / safe_project_id
+
+
+def get_project_metadata_path(project_id: str) -> Path:
+    return get_project_directory(project_id) / "project_metadata.json"
+
+
+def save_project_metadata(project_id: str, metadata: dict) -> None:
+    metadata_path = get_project_metadata_path(project_id)
+    temporary_path = metadata_path.with_suffix(".tmp")
+
+    with temporary_path.open("w", encoding="utf-8") as output:
+        json.dump(metadata, output, ensure_ascii=False, indent=2)
+
+    temporary_path.replace(metadata_path)
+
+
+def load_project_metadata(project_id: str) -> dict:
+    metadata_path = get_project_metadata_path(project_id)
+
+    if not metadata_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Project record not found. Please register the project again."
+        )
+
+    try:
+        with metadata_path.open("r", encoding="utf-8") as source:
+            metadata = json.load(source)
+
+        if metadata.get("project_id") != project_id:
+            raise ValueError("Project ID mismatch.")
+
+        return metadata
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to read project metadata."
+        )
+
+
+@app.post("/projects")
+def register_project(
+    project_id: str = Form(...),
+    project_title: str = Form(...),
+    research_title: str = Form(""),
+    description: str = Form(""),
+    objectives: str = Form("")
+):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", project_id or ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid project ID."
+        )
+
+    if not project_title.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Project title is required."
+        )
+
+    project_dir = get_project_directory(project_id)
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata_path = get_project_metadata_path(project_id)
+
+    if metadata_path.exists():
+        metadata = load_project_metadata(project_id)
+
+        raise HTTPException(
+            status_code=409,
+            detail="Project is already registered."
+        )
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    metadata = {
+        "project_id": project_id,
+        "project_title": project_title.strip(),
+        "research_title": research_title.strip(),
+        "description": description.strip(),
+        "objectives": objectives.strip(),
+        "created_at": now,
+        "updated_at": now,
+        "uploaded_files": {},
+        "research_analysis": None,
+        "ml_results": None,
+        "deliverables": {
+            "thesis_docx": {
+                "generated": False,
+                "downloaded": False,
+                "downloaded_at": None
+            },
+            "web_system_zip": {
+                "generated": False,
+                "downloaded": False,
+                "downloaded_at": None
+            }
+        },
+        "expires_at": None
+    }
+
+    save_project_metadata(project_id, metadata)
+
+    return {
+        "status": "registered",
+        "message": "Research project registered successfully.",
+        "project_id": project_id,
+        "created_at": now
+    }
+
 
 
 @app.post("/upload")
@@ -1318,5 +1466,902 @@ AGGREGATED DATASET PROFILE:
             detail=(
                 "Gemini research analysis failed. "
                 f"Please try again. ({str(error)[:200]})"
+            )
+        )
+
+# ---------------------------------------------------------------------------
+# MACHINE LEARNING
+# ---------------------------------------------------------------------------
+
+def load_ml_dataframe(file_path: Path) -> pd.DataFrame:
+    """Load the uploaded CSV/Excel dataset for model training."""
+    extension = file_path.suffix.lower()
+
+    if extension == ".csv":
+        try:
+            dataframe = pd.read_csv(file_path, encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            dataframe = pd.read_csv(file_path, encoding="cp1252")
+    elif extension in {".xls", ".xlsx"}:
+        dataframe = pd.read_excel(
+            file_path,
+            engine="xlrd" if extension == ".xls" else "openpyxl"
+        )
+    else:
+        raise ValueError("Machine Learning requires a CSV or Excel dataset.")
+
+    if dataframe.empty:
+        raise ValueError("The dataset contains no data rows.")
+
+    # Avoid ambiguous selection and preprocessing when column labels repeat.
+    if dataframe.columns.duplicated().any():
+        duplicates = [
+            str(column)
+            for column in dataframe.columns[dataframe.columns.duplicated()]
+        ]
+        raise ValueError(
+            "Duplicate column names must be renamed before Machine Learning: "
+            + ", ".join(duplicates[:10])
+        )
+
+    dataframe = dataframe.replace(r"^\s*$", pd.NA, regex=True)
+    dataframe.columns = [str(column).strip() for column in dataframe.columns]
+
+    if any(not column for column in dataframe.columns):
+        raise ValueError("All dataset columns must have a column name.")
+
+    return dataframe
+
+
+def build_ml_preprocessor(dataframe: pd.DataFrame) -> ColumnTransformer:
+    """Impute and encode mixed numeric/categorical predictor columns."""
+    numeric_columns = dataframe.select_dtypes(
+        include=["number", "bool"]
+    ).columns.tolist()
+
+    categorical_columns = [
+        column for column in dataframe.columns
+        if column not in numeric_columns
+    ]
+
+    transformers = []
+
+    if numeric_columns:
+        numeric_pipeline = Pipeline(steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler())
+        ])
+        transformers.append(
+            ("numeric", numeric_pipeline, numeric_columns)
+        )
+
+    if categorical_columns:
+        categorical_pipeline = Pipeline(steps=[
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("encoder", OneHotEncoder(handle_unknown="ignore"))
+        ])
+        transformers.append(
+            ("categorical", categorical_pipeline, categorical_columns)
+        )
+
+    if not transformers:
+        raise ValueError("No usable predictor columns remain.")
+
+    return ColumnTransformer(
+        transformers=transformers,
+        remainder="drop"
+    )
+
+
+def identify_high_uniqueness_columns(dataframe: pd.DataFrame) -> list:
+    """
+    Flag potentially identifier-like columns for researcher review.
+    High uniqueness alone does not automatically exclude a variable.
+    """
+    flagged = []
+
+    for column in dataframe.columns:
+        values = dataframe[column].dropna()
+
+        if len(values) < 20:
+            continue
+
+        unique_count = int(values.nunique(dropna=True))
+        ratio = unique_count / max(len(values), 1)
+
+        if unique_count >= 20 and ratio >= 0.90:
+            flagged.append({
+                "column": str(column),
+                "unique_values": unique_count,
+                "non_missing_values": int(len(values)),
+                "uniqueness_ratio": round(ratio, 4),
+                "action": (
+                    "Review this variable. It may be an identifier, "
+                    "but high uniqueness alone is not enough to exclude it."
+                )
+            })
+
+    return flagged
+
+
+def parse_feature_columns(
+    requested_features: str,
+    available_columns: list
+) -> list:
+    """Accept a JSON array or comma-separated list from a form field."""
+    if not requested_features or not requested_features.strip():
+        return []
+
+    try:
+        parsed = json.loads(requested_features)
+        if isinstance(parsed, list):
+            selected = [str(item).strip() for item in parsed]
+        else:
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
+        selected = [
+            item.strip()
+            for item in requested_features.split(",")
+            if item.strip()
+        ]
+
+    if len(selected) != len(set(selected)):
+        raise ValueError("A predictor column was selected more than once.")
+
+    unknown = [column for column in selected if column not in available_columns]
+    if unknown:
+        raise ValueError(
+            "Unknown predictor column(s): " + ", ".join(unknown[:10])
+        )
+
+    return selected
+
+
+def clean_ml_predictors(
+    dataframe: pd.DataFrame,
+    target_column: str = ""
+) -> tuple:
+    """
+    Exclude recognized ID columns and unusable constant/empty columns.
+    High-uniqueness columns are reported for review, not silently removed.
+    """
+    identifier_columns = [
+        str(column)
+        for column in dataframe.columns
+        if normalize_column_name(column) in IDENTIFIER_COLUMN_NAMES
+    ]
+
+    constant_columns = [
+        str(column)
+        for column in dataframe.columns
+        if column != target_column
+        and dataframe[column].nunique(dropna=True) <= 1
+    ]
+
+    excluded = set(identifier_columns) | set(constant_columns)
+
+    predictors = [
+        column for column in dataframe.columns
+        if column != target_column and column not in excluded
+    ]
+
+    high_uniqueness = identify_high_uniqueness_columns(
+        dataframe[predictors]
+    ) if predictors else []
+
+    return predictors, identifier_columns, constant_columns, high_uniqueness
+
+
+def infer_supervised_task(target: pd.Series) -> str:
+    """Conservative target-type inference; researcher can override explicitly."""
+    non_missing = target.dropna()
+
+    if non_missing.empty:
+        raise ValueError("The selected target column contains no usable values.")
+
+    if (
+        pd.api.types.is_object_dtype(non_missing)
+        or pd.api.types.is_string_dtype(non_missing)
+        or pd.api.types.is_bool_dtype(non_missing)
+        or isinstance(non_missing.dtype, pd.CategoricalDtype)
+    ):
+        return "classification"
+
+    unique_count = int(non_missing.nunique())
+
+    # Low-cardinality numeric outcomes are commonly categories/ratings.
+    if unique_count <= min(10, max(2, int(len(non_missing) * 0.10))):
+        return "classification"
+
+    return "regression"
+
+
+def train_classification_models(
+    predictors: pd.DataFrame,
+    target: pd.Series
+) -> dict:
+    """Compare candidate classifiers using training-only CV, then holdout test."""
+    class_counts = target.value_counts(dropna=True)
+
+    if len(class_counts) < 2:
+        raise ValueError("Classification requires at least two target classes.")
+
+    if int(class_counts.min()) < 2:
+        raise ValueError(
+            "Each target class needs at least two records for a stratified split. "
+            "Review or collect more data for rare classes."
+        )
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        predictors,
+        target,
+        test_size=0.20,
+        random_state=42,
+        stratify=target
+    )
+
+    min_train_class_count = int(y_train.value_counts().min())
+    cv_folds = min(5, min_train_class_count)
+
+    if cv_folds < 2:
+        raise ValueError(
+            "There are not enough training examples per class for "
+            "cross-validation."
+        )
+
+    cv = StratifiedKFold(
+        n_splits=cv_folds,
+        shuffle=True,
+        random_state=42
+    )
+
+    candidates = {
+        "Logistic Regression": LogisticRegression(
+            max_iter=2000,
+            class_weight="balanced"
+        ),
+        "Random Forest Classifier": RandomForestClassifier(
+            n_estimators=250,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1
+        ),
+        "Extra Trees Classifier": ExtraTreesClassifier(
+            n_estimators=250,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1
+        ),
+        "Decision Tree Classifier": DecisionTreeClassifier(
+            class_weight="balanced",
+            random_state=42
+        )
+    }
+
+    comparisons = []
+    best_name = None
+    best_score = float("-inf")
+    best_pipeline = None
+
+    for name, estimator in candidates.items():
+        pipeline = Pipeline(steps=[
+            ("preprocessor", build_ml_preprocessor(X_train)),
+            ("model", estimator)
+        ])
+
+        try:
+            scores = cross_val_score(
+                pipeline,
+                X_train,
+                y_train,
+                cv=cv,
+                scoring="f1_macro",
+                n_jobs=1,
+                error_score="raise"
+            )
+            mean_score = float(scores.mean())
+            std_score = float(scores.std())
+        except Exception as error:
+            comparisons.append({
+                "algorithm": name,
+                "cv_macro_f1": None,
+                "error": str(error)[:180]
+            })
+            continue
+
+        comparisons.append({
+            "algorithm": name,
+            "cv_macro_f1": round(mean_score, 6),
+            "cv_standard_deviation": round(std_score, 6)
+        })
+
+        if mean_score > best_score:
+            best_score = mean_score
+            best_name = name
+            best_pipeline = pipeline
+
+    if best_pipeline is None:
+        raise ValueError(
+            "No classification model could be trained. "
+            "Check missing values, target classes, and predictor data types."
+        )
+
+    best_pipeline.fit(X_train, y_train)
+    predictions = best_pipeline.predict(X_test)
+
+    report = classification_report(
+        y_test,
+        predictions,
+        output_dict=True,
+        zero_division=0
+    )
+
+    return {
+        "task": "classification",
+        "selected_algorithm": best_name,
+        "selection_method": (
+            f"Highest mean macro-F1 across {cv_folds}-fold stratified "
+            "cross-validation on the training partition."
+        ),
+        "cross_validation": comparisons,
+        "test_metrics": {
+            "accuracy": round(float(accuracy_score(y_test, predictions)), 6),
+            "macro_f1": round(
+                float(f1_score(y_test, predictions, average="macro",
+                               zero_division=0)),
+                6
+            ),
+            "weighted_f1": round(
+                float(f1_score(y_test, predictions, average="weighted",
+                               zero_division=0)),
+                6
+            ),
+            "classification_report": report
+        },
+        "data_split": {
+            "training_rows": int(len(X_train)),
+            "testing_rows": int(len(X_test)),
+            "test_size": 0.20,
+            "random_state": 42
+        },
+        "target_class_counts": {
+            str(label): int(count)
+            for label, count in target.value_counts().items()
+        }
+    }
+
+
+def train_regression_models(
+    predictors: pd.DataFrame,
+    target: pd.Series
+) -> dict:
+    """Compare regression models using training-only CV, then holdout test."""
+    if len(target) < 10:
+        raise ValueError(
+            "Regression requires at least 10 usable records for a "
+            "meaningful train/test evaluation."
+        )
+
+    if target.nunique(dropna=True) < 2:
+        raise ValueError("The selected regression target has no variation.")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        predictors,
+        target,
+        test_size=0.20,
+        random_state=42
+    )
+
+    cv_folds = min(5, max(2, len(X_train) // 3))
+    cv = KFold(
+        n_splits=cv_folds,
+        shuffle=True,
+        random_state=42
+    )
+
+    candidates = {
+        "Ridge Regression": Ridge(),
+        "Extra Trees Regressor": ExtraTreesRegressor(
+            n_estimators=250,
+            random_state=42,
+            n_jobs=-1
+        )
+    }
+
+    comparisons = []
+    best_name = None
+    best_score = float("-inf")
+    best_pipeline = None
+
+    for name, estimator in candidates.items():
+        pipeline = Pipeline(steps=[
+            ("preprocessor", build_ml_preprocessor(X_train)),
+            ("model", estimator)
+        ])
+
+        try:
+            scores = cross_val_score(
+                pipeline,
+                X_train,
+                y_train,
+                cv=cv,
+                scoring="neg_root_mean_squared_error",
+                n_jobs=1,
+                error_score="raise"
+            )
+            mean_rmse = float(-scores.mean())
+            std_rmse = float(scores.std())
+        except Exception as error:
+            comparisons.append({
+                "algorithm": name,
+                "cv_rmse": None,
+                "error": str(error)[:180]
+            })
+            continue
+
+        comparisons.append({
+            "algorithm": name,
+            "cv_rmse": round(mean_rmse, 6),
+            "cv_rmse_standard_deviation": round(std_rmse, 6)
+        })
+
+        # Negative RMSE is the score used for selection.
+        if -mean_rmse > best_score:
+            best_score = -mean_rmse
+            best_name = name
+            best_pipeline = pipeline
+
+    if best_pipeline is None:
+        raise ValueError(
+            "No regression model could be trained. Check target and predictor data."
+        )
+
+    best_pipeline.fit(X_train, y_train)
+    predictions = best_pipeline.predict(X_test)
+
+    mse = float(mean_squared_error(y_test, predictions))
+    test_r2 = (
+        float(r2_score(y_test, predictions))
+        if len(y_test) >= 2 else None
+    )
+
+    return {
+        "task": "regression",
+        "selected_algorithm": best_name,
+        "selection_method": (
+            f"Lowest mean RMSE across {cv_folds}-fold cross-validation "
+            "on the training partition."
+        ),
+        "cross_validation": comparisons,
+        "test_metrics": {
+            "mae": round(float(mean_absolute_error(y_test, predictions)), 6),
+            "rmse": round(math.sqrt(mse), 6),
+            "r2": round(test_r2, 6) if test_r2 is not None else None
+        },
+        "data_split": {
+            "training_rows": int(len(X_train)),
+            "testing_rows": int(len(X_test)),
+            "test_size": 0.20,
+            "random_state": 42
+        }
+    }
+
+
+def train_clustering_models(predictors: pd.DataFrame) -> dict:
+    """
+    Compare K-Means solutions with k >= 3.
+    This deliberately avoids selecting a two-cluster solution.
+    """
+    if len(predictors) < 4:
+        raise ValueError(
+            "Clustering requires at least four usable records to evaluate "
+            "solutions with three or more clusters."
+        )
+
+    preprocessor = build_ml_preprocessor(predictors)
+    transformed = preprocessor.fit_transform(predictors)
+
+    if hasattr(transformed, "toarray"):
+        transformed = transformed.toarray()
+
+    if transformed.shape[1] == 0:
+        raise ValueError("No usable features remain for clustering.")
+
+    if not all(pd.notna(transformed).ravel()):
+        raise ValueError(
+            "Preprocessing produced missing or invalid values. "
+            "Review the dataset before clustering."
+        )
+
+    maximum_k = min(6, len(predictors) - 1)
+    comparisons = []
+    best_model = None
+    best_k = None
+    best_silhouette = float("-inf")
+
+    for k in range(3, maximum_k + 1):
+        model = KMeans(
+            n_clusters=k,
+            random_state=42,
+            n_init=10
+        )
+        labels = model.fit_predict(transformed)
+
+        if len(set(labels)) < 2 or len(set(labels)) >= len(labels):
+            continue
+
+        score = float(silhouette_score(transformed, labels))
+
+        comparisons.append({
+            "algorithm": "K-Means",
+            "clusters": int(k),
+            "silhouette_score": round(score, 6),
+            "inertia": round(float(model.inertia_), 6),
+            "cluster_sizes": {
+                str(label): int(count)
+                for label, count in pd.Series(labels).value_counts().sort_index().items()
+            }
+        })
+
+        if score > best_silhouette:
+            best_silhouette = score
+            best_model = model
+            best_k = k
+
+    if best_model is None:
+        raise ValueError(
+            "No valid K-Means solution with at least three clusters "
+            "could be evaluated. Review the number and variation of records."
+        )
+
+    labels = best_model.labels_
+
+    return {
+        "task": "clustering",
+        "selected_algorithm": "K-Means",
+        "selected_cluster_count": int(best_k),
+        "selection_method": (
+            "Highest silhouette score among evaluated K-Means solutions "
+            "with k from 3 to the permitted maximum. A two-cluster solution "
+            "was not considered."
+        ),
+        "candidate_solutions": comparisons,
+        "test_metrics": {
+            "silhouette_score": round(float(best_silhouette), 6),
+            "inertia": round(float(best_model.inertia_), 6)
+        },
+        "cluster_sizes": {
+            str(label): int(count)
+            for label, count in pd.Series(labels).value_counts().sort_index().items()
+        },
+        "data_split": {
+            "rows_used": int(len(predictors)),
+            "method": "All usable records; unsupervised clustering."
+        }
+    }
+
+
+@app.post("/machine-learning")
+def run_machine_learning(
+    project_id: str = Form(...),
+    dataset_filename: str = Form(...),
+    task_type: str = Form("auto"),
+    target_column: str = Form(""),
+    feature_columns: str = Form(""),
+    research_objectives: str = Form("")
+):
+    """
+    Train and evaluate a model using the project's uploaded dataset.
+
+    Supervised learning requires an explicitly selected target column.
+    Clustering does not use a target. Raw dataset rows are not sent to Gemini
+    or returned in the API response.
+    """
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", project_id or ""):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid project ID."
+        )
+
+    if (
+        not dataset_filename
+        or Path(dataset_filename).name != dataset_filename
+        or not re.fullmatch(
+            r"dataset_[a-fA-F0-9]+\.(csv|xls|xlsx)",
+            dataset_filename,
+            re.IGNORECASE
+        )
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid stored dataset filename."
+        )
+
+    if task_type not in {"auto", "classification", "regression", "clustering"}:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid task type. Choose auto, classification, "
+                "regression, or clustering."
+            )
+        )
+
+    file_path = get_project_directory(project_id) / dataset_filename
+
+    if not file_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Uploaded dataset not found. Please upload it again."
+        )
+
+    try:
+        dataframe = load_ml_dataframe(file_path)
+
+        # Empty and fully missing columns cannot contribute to model training.
+        dataframe = dataframe.dropna(axis=1, how="all")
+
+        if dataframe.empty or dataframe.shape[1] < 2:
+            raise ValueError(
+                "The dataset needs at least two usable columns."
+            )
+
+        if target_column and target_column not in dataframe.columns:
+            raise ValueError(
+                f"Target column '{target_column}' was not found in the dataset."
+            )
+
+        objective_text = (research_objectives or "").strip().lower()
+        objective_suggests_clustering = any(
+            phrase in objective_text
+            for phrase in (
+                "k-means", "k means", "clustering", "cluster analysis",
+                "segment respondents", "customer segmentation",
+                "group similar respondents", "identify respondent profiles",
+                "identify clusters", "clusters of respondents"
+            )
+        )
+
+        if task_type == "clustering":
+            if target_column:
+                raise ValueError(
+                    "Do not provide a target column for clustering. "
+                    "Clustering is an unsupervised task."
+                )
+            effective_task = "clustering"
+
+        elif task_type == "auto" and not target_column and objective_suggests_clustering:
+            effective_task = "clustering"
+
+        else:
+            if not target_column:
+                raise ValueError(
+                    "Select the target column for classification/regression, "
+                    "or explicitly choose clustering. ThesisAI will not guess "
+                    "a prediction target."
+                )
+
+            if normalize_column_name(target_column) in IDENTIFIER_COLUMN_NAMES:
+                raise ValueError(
+                    "A recognized identifier column cannot be used as the "
+                    "prediction target."
+                )
+
+            effective_task = (
+                infer_supervised_task(dataframe[target_column])
+                if task_type == "auto"
+                else task_type
+            )
+
+        candidate_features, identifier_columns, constant_columns, high_uniqueness = (
+            clean_ml_predictors(
+                dataframe,
+                target_column if effective_task != "clustering" else ""
+            )
+        )
+
+        requested_features = parse_feature_columns(
+            feature_columns,
+            dataframe.columns.tolist()
+        )
+
+        if requested_features:
+            invalid_target_selection = (
+                target_column and target_column in requested_features
+            )
+            if invalid_target_selection:
+                raise ValueError(
+                    "The target column cannot also be selected as a predictor."
+                )
+
+            recognized_ids_selected = [
+                column for column in requested_features
+                if normalize_column_name(column) in IDENTIFIER_COLUMN_NAMES
+            ]
+            if recognized_ids_selected:
+                raise ValueError(
+                    "Recognized identifier columns cannot be predictors: "
+                    + ", ".join(recognized_ids_selected)
+                )
+
+            selected_features = requested_features
+        else:
+            selected_features = candidate_features
+
+        if not selected_features:
+            raise ValueError(
+                "No usable predictor columns remain after excluding recognized "
+                "identifiers and constant columns."
+            )
+
+        predictors = dataframe[selected_features].copy()
+
+        # Remove rows with no predictor information. Supervised tasks also
+        # remove rows without a target value.
+        usable_mask = predictors.notna().any(axis=1)
+
+        if effective_task != "clustering":
+            target = dataframe[target_column]
+            usable_mask &= target.notna()
+            target = target.loc[usable_mask].copy()
+        else:
+            target = None
+
+        predictors = predictors.loc[usable_mask].copy()
+
+        if predictors.empty:
+            raise ValueError(
+                "No records contain usable predictor values."
+            )
+
+        # Remove predictor columns that are entirely missing after row filtering.
+        predictors = predictors.dropna(axis=1, how="all")
+
+        if predictors.empty:
+            raise ValueError("All selected predictor columns are empty.")
+
+        # Prevent accidental use of non-finite numeric values.
+        for column in predictors.select_dtypes(include=["number"]).columns:
+            predictors[column] = predictors[column].replace(
+                [float("inf"), float("-inf")],
+                pd.NA
+            )
+
+        if effective_task == "classification":
+            if target.nunique(dropna=True) < 2:
+                raise ValueError(
+                    "Classification requires at least two distinct target classes."
+                )
+            ml_result = train_classification_models(predictors, target)
+
+        elif effective_task == "regression":
+            try:
+                target = pd.to_numeric(target, errors="raise")
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Regression target must contain numeric values. "
+                    "Choose classification if the target represents categories."
+                )
+
+            finite_target = target.map(
+                lambda value: pd.notna(value) and math.isfinite(float(value))
+            )
+            predictors = predictors.loc[finite_target]
+            target = target.loc[finite_target]
+
+            if len(target) < 10:
+                raise ValueError(
+                    "Regression requires at least 10 records with finite target values."
+                )
+
+            ml_result = train_regression_models(predictors, target)
+
+        else:
+            ml_result = train_clustering_models(predictors)
+
+        warnings = []
+
+        if objective_suggests_clustering and effective_task != "clustering":
+            warnings.append(
+                "The research objectives mention clustering/segmentation, but "
+                "a supervised task was selected. Confirm that this task matches "
+                "the approved methodology."
+            )
+
+        if effective_task == "clustering" and target_column:
+            warnings.append(
+                "Clustering does not use a target variable."
+            )
+
+        if identifier_columns:
+            warnings.append(
+                "Recognized identifier columns were excluded from default predictors: "
+                + ", ".join(identifier_columns)
+            )
+
+        if constant_columns:
+            warnings.append(
+                "Constant columns were excluded from default predictors: "
+                + ", ".join(constant_columns[:15])
+            )
+
+        if high_uniqueness:
+            warnings.append(
+                "High-uniqueness predictor columns were retained unless manually "
+                "excluded. Review whether they are legitimate research variables "
+                "or identifiers."
+            )
+
+        if effective_task in {"classification", "regression"}:
+            warnings.append(
+                "The reported test metrics are based on a single 80/20 holdout "
+                "split after model selection by cross-validation on the training "
+                "partition. They are estimates, not proof of generalization."
+            )
+        else:
+            warnings.append(
+                "Silhouette score measures separation in the transformed feature "
+                "space. It does not establish that clusters are meaningful "
+                "research groups."
+            )
+
+        if research_objectives.strip():
+            objective_note = (
+                "Research objectives were supplied as context, but this endpoint "
+                "does not automatically establish that the selected target or "
+                "features operationalize those objectives. Verify alignment "
+                "against the approved methodology."
+            )
+        else:
+            objective_note = (
+                "No research objectives were supplied. Confirm that the selected "
+                "task and variables match the approved research objectives."
+            )
+
+        warnings.append(objective_note)
+
+        response = {
+            "status": "completed",
+            "message": "Machine Learning model training and evaluation completed.",
+            "project_id": project_id,
+            "dataset_filename": dataset_filename,
+            "task": effective_task,
+            "target_column": (
+                target_column if effective_task != "clustering" else None
+            ),
+            "predictor_columns": predictors.columns.tolist(),
+            "rows_used": int(len(predictors)),
+            "columns_excluded": {
+                "recognized_identifiers": identifier_columns,
+                "constant_columns": constant_columns
+            },
+            "high_uniqueness_columns_for_review": high_uniqueness,
+            "research_objectives_context": (
+                research_objectives.strip()[:3000]
+                if research_objectives.strip()
+                else None
+            ),
+            "results": ml_result,
+            "warnings": warnings,
+            "generated_at": datetime.now(timezone.utc).isoformat()
+        }
+
+        # Ensure NumPy/Pandas scalar values are JSON serializable.
+        return json.loads(json.dumps(response, default=str))
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error)[:500]
+        )
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Machine Learning failed while preparing or training the model. "
+                f"Review the dataset and try again. ({str(error)[:250]})"
             )
         )

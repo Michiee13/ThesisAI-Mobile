@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private val uploadUrl = "$backendBaseUrl/upload"
     private val analysisUrl = "$backendBaseUrl/analyze-file"
     private val projectAnalysisUrl = "$backendBaseUrl/analyze-project"
+    private val projectRegistrationUrl = "$backendBaseUrl/projects"
 
     private val preferences by lazy {
         getSharedPreferences("thesisai_projects", MODE_PRIVATE)
@@ -538,104 +539,197 @@ addFeatureCard(
         }
     }
 
-    private fun showCreateProject() {
-        val scrollView = ScrollView(this)
-        scrollView.setBackgroundColor(backgroundColor)
 
-        val container = LinearLayout(this)
-        container.orientation = LinearLayout.VERTICAL
-        container.setPadding(22, 28, 22, 28)
+private fun showCreateProject() {
+    val scrollView = ScrollView(this)
+    scrollView.setBackgroundColor(backgroundColor)
 
-        scrollView.addView(container)
+    val container = LinearLayout(this)
+    container.orientation = LinearLayout.VERTICAL
+    container.setPadding(22, 28, 22, 28)
 
-        container.addView(
-            text("Create New Project", 26f, darkColor, true)
+    scrollView.addView(container)
+
+    container.addView(
+        text("Create New Project", 26f, darkColor, true)
+    )
+
+    container.addView(
+        text(
+            "Enter the details of your research project.",
+            14f,
+            mutedColor
         )
+    )
 
-        container.addView(
-            text(
-                "Enter the details of your research project.",
-                14f,
-                mutedColor
-            )
-        )
+    addSpace(container, 24)
 
-        addSpace(container, 24)
+    val projectTitle = createInput("Enter project title")
+    val researchTitle = createInput("Enter complete research title")
 
-        val projectTitle = createInput("Enter project title")
-        val researchTitle = createInput("Enter complete research title")
+    val description = createInput(
+        "Describe your research project",
+        true
+    )
 
-        val description = createInput(
-            "Describe your research project",
-            true
-        )
+    val objectives = createInput(
+        "Enter your research objectives",
+        true
+    )
 
-        val objectives = createInput(
-            "Enter your research objectives",
-            true
-        )
+    addField(container, "Project Title *", projectTitle)
+    addField(container, "Research Title", researchTitle)
+    addField(container, "Research Description", description)
+    addField(container, "Research Objectives", objectives)
 
-        addField(container, "Project Title *", projectTitle)
-        addField(container, "Research Title", researchTitle)
-        addField(container, "Research Description", description)
-        addField(container, "Research Objectives", objectives)
+    addSpace(container, 16)
 
-        addSpace(container, 16)
+    container.addView(
+        createButton("Save Project") {
 
-        container.addView(
-            createButton("Save Project") {
+            val title = projectTitle.text.toString().trim()
 
-                val title = projectTitle.text.toString().trim()
+            if (title.isEmpty()) {
+                projectTitle.error = "Project title is required."
+                projectTitle.requestFocus()
+                return@createButton
+            }
 
-                if (title.isEmpty()) {
-                    projectTitle.error = "Project title is required."
-                    projectTitle.requestFocus()
-                    return@createButton
+            val projectId = System.currentTimeMillis().toString()
+            val research = researchTitle.text.toString().trim()
+            val projectDescription = description.text.toString().trim()
+            val projectObjectives = objectives.text.toString().trim()
+
+            val project = JSONObject().apply {
+                put("id", projectId)
+                put("projectTitle", title)
+                put("researchTitle", research)
+                put("description", projectDescription)
+                put("objectives", projectObjectives)
+            }
+
+            thread {
+                var success = false
+                var resultMessage = "Unable to register project."
+                var connection: HttpURLConnection? = null
+
+                try {
+                    connection =
+                        URL(projectRegistrationUrl)
+                            .openConnection() as HttpURLConnection
+
+                    connection.requestMethod = "POST"
+                    connection.connectTimeout = 60000
+                    connection.readTimeout = 180000
+                    connection.doOutput = true
+
+                    connection.setRequestProperty(
+                        "Content-Type",
+                        "application/x-www-form-urlencoded"
+                    )
+
+                    connection.setRequestProperty(
+                        "Accept",
+                        "application/json"
+                    )
+
+                    val formData = listOf(
+                        "project_id" to projectId,
+                        "project_title" to title,
+                        "research_title" to research,
+                        "description" to projectDescription,
+                        "objectives" to projectObjectives
+                    ).joinToString("&") { (key, value) ->
+                        "${URLEncoder.encode(key, "UTF-8")}=" +
+                            URLEncoder.encode(value, "UTF-8")
+                    }
+
+                    connection.outputStream.use { output ->
+                        output.write(formData.toByteArray(Charsets.UTF_8))
+                        output.flush()
+                    }
+
+                    val responseCode = connection.responseCode
+
+                    val responseText = if (responseCode in 200..299) {
+                        connection.inputStream.bufferedReader().use {
+                            it.readText()
+                        }
+                    } else {
+                        connection.errorStream?.bufferedReader()?.use {
+                            it.readText()
+                        } ?: "No error details available."
+                    }
+
+                    success = responseCode in 200..299
+
+                    resultMessage = if (success) {
+                        "Project registered successfully!"
+                    } else {
+                        "Registration failed (HTTP $responseCode): $responseText"
+                    }
+
+                } catch (e: Exception) {
+                    resultMessage =
+                        "Connection error: ${e.localizedMessage ?: "Unknown error"}"
+                } finally {
+                    connection?.disconnect()
                 }
 
-                val projects = getProjects()
+                runOnUiThread {
+                    if (success) {
+                        try {
+                            val projects = getProjects()
+                            projects.put(project)
 
-                val project = JSONObject().apply {
-                    put("id", System.currentTimeMillis().toString())
-                    put("projectTitle", title)
-                    put(
-                        "researchTitle",
-                        researchTitle.text.toString().trim()
-                    )
-                    put(
-                        "description",
-                        description.text.toString().trim()
-                    )
-                    put(
-                        "objectives",
-                        objectives.text.toString().trim()
-                    )
+                            val saved = preferences.edit()
+                                .putString("projects", projects.toString())
+                                .commit()
+
+                            if (saved) {
+                                Toast.makeText(
+                                    this,
+                                    "Project registered and saved successfully!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+
+                                showDashboard()
+                            } else {
+                                Toast.makeText(
+                                    this,
+                                    "Project registered on the backend, but local saving failed. Do not create another project with the same details yet.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+
+                        } catch (e: Exception) {
+                            Toast.makeText(
+                                this,
+                                "Backend registration succeeded, but local saving failed: ${e.localizedMessage}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } else {
+                        Toast.makeText(
+                            this,
+                            resultMessage,
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
-
-                projects.put(project)
-
-                preferences.edit()
-                    .putString("projects", projects.toString())
-                    .apply()
-
-                Toast.makeText(
-                    this,
-                    "Project saved successfully!",
-                    Toast.LENGTH_SHORT
-                ).show()
-
-                showDashboard()
             }
-        )
+        }
+    )
 
-        container.addView(
-            createButton("Back to Dashboard") {
-                showDashboard()
-            }
-        )
+    container.addView(
+        createButton("Back to Dashboard") {
+            showDashboard()
+        }
+    )
 
-        showScreen(scrollView)
-    }
+    showScreen(scrollView)
+}
+
 
     private fun displaySavedProjects(parent: LinearLayout) {
         val projects = getProjects()
